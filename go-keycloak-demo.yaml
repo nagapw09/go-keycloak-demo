@@ -1,0 +1,189 @@
+namespace: go-keycloak-demo
+
+app-db:
+  defines: runnable
+  inherits: postgresql/db
+  containers:
+    postgres:
+      paths:
+        # Mount a single init script file (not a directory) to avoid permission issues
+        # with the entrypoint scanning /docker-entrypoint-initdb.d.
+        - "blobs://postgres-init:/docker-entrypoint-initdb.d/init.sql"
+  variables:
+    db-name:
+      type: string
+      value: <- $db-name default("app")
+      env: POSTGRES_DB
+    db-user:
+      type: string
+      value: <- $db-user default("app")
+      env: POSTGRES_USER
+    db-pass:
+      type: string
+      value: <- $db-pass default("app")
+      env: POSTGRES_PASSWORD
+
+keycloak-db:
+  defines: runnable
+  inherits: postgresql/db
+  variables:
+    db-name:
+      type: string
+      value: <- $db-name default("keycloak")
+      env: POSTGRES_DB
+    db-user:
+      type: string
+      value: <- $db-user default("keycloak")
+      env: POSTGRES_USER
+    db-pass:
+      type: string
+      value: <- secret("keycloak-db-password")
+      env: POSTGRES_PASSWORD
+  permitted-secrets:
+    keycloak-db-password: true
+
+keycloak:
+  defines: runnable
+  containers:
+    keycloak:
+      image: "quay.io/keycloak/keycloak:26.0"
+      bash: /opt/keycloak/bin/kc.sh start-dev --import-realm
+      paths:
+        - "blobs://keycloak-realm:/opt/keycloak/data/import/realm-export.json"
+  services:
+    http:
+      protocol: tcp
+      container: keycloak
+      port: 8080
+      ingress-routes:
+        keycloak:
+          path-prefix: /keycloak/
+          path-rewrite:
+            regex: "^/keycloak/(.*)"
+            to: "/$1"
+    management:
+      protocol: tcp
+      container: keycloak
+      port: 9000
+  connections:
+    db:
+      target: go-keycloak-demo/keycloak-db
+      service: postgres
+  depends:
+    wait-for:
+      runnables:
+        - go-keycloak-demo/keycloak-db
+      timeout: 300
+  checks:
+    readiness:
+      # Keycloak 26 health endpoints are disabled by default unless KC_HEALTH_ENABLED=true.
+      # Use the management interface (port 9000) for readiness/liveness endpoints.
+      code: http-get-service("go-keycloak-demo/keycloak", "management", "/health/ready") get-member("status") 200 eq?
+      initialDelay: 20
+      period: 10
+      attempts: 30
+    liveness:
+      code: http-get-service("go-keycloak-demo/keycloak", "management", "/health/live") get-member("status") 200 eq?
+      initialDelay: 30
+      period: 30
+      attempts: 10
+  variables:
+    admin-username:
+      type: string
+      value: <- $admin-username default("admin")
+      env: KC_BOOTSTRAP_ADMIN_USERNAME
+    admin-password:
+      type: string
+      value: <- $admin-password default("admin")
+      env: KC_BOOTSTRAP_ADMIN_PASSWORD
+    # Required for /health/* endpoints on Keycloak 26+
+    health-enabled:
+      type: bool
+      value: true
+      env: KC_HEALTH_ENABLED
+    db-name:
+      type: string
+      value: <- $db-name default("keycloak")
+    db-user:
+      type: string
+      value: <- $db-user default("keycloak")
+      env: KC_DB_USERNAME
+    db-pass:
+      type: string
+      value: <- secret("keycloak-db-password")
+      env: KC_DB_PASSWORD
+    db-vendor:
+      type: string
+      value: postgres
+      env: KC_DB
+    db-jdbc-url:
+      type: string
+      value: <- "jdbc:postgresql://" connection-hostname("db") ":5432/" $db-name concat-all
+      env: KC_DB_URL
+  permitted-secrets:
+    keycloak-db-password: true
+
+api:
+  defines: runnable
+  containers:
+    main:
+      image: api:latest
+  services:
+    http:
+      protocol: tcp
+      container: main
+      port: 8080
+      ingress-routes:
+        api:
+          path-prefix: /
+  connections:
+    db:
+      target: go-keycloak-demo/app-db
+      service: postgres
+    keycloak:
+      target: go-keycloak-demo/keycloak
+      service: http
+  depends:
+    wait-for:
+      runnables:
+        - go-keycloak-demo/app-db
+        - go-keycloak-demo/keycloak
+      timeout: 240
+  checks:
+    readiness:
+      code: http-get-service("go-keycloak-demo/api", "http", "/health") get-member("status") 200 eq?
+      initialDelay: 5
+      period: 10
+  variables:
+    app-port:
+      type: int
+      value: 8080
+      env: APP_PORT
+    db-name:
+      type: string
+      value: <- $db-name default("app")
+    db-user:
+      type: string
+      value: <- $db-user default("app")
+    db-pass:
+      type: string
+      value: <- $db-pass default("app")
+    database-url:
+      type: string
+      value: <- "postgres://" $db-user ":" $db-pass "@" connection-hostname("db") ":5432/" $db-name "?sslmode=disable" concat-all
+      env: DATABASE_URL
+    keycloak-realm:
+      type: string
+      value: go-demo
+    keycloak-issuer-url:
+      type: string
+      value: <- "http://" connection-hostname("keycloak") ":8080/realms/" $keycloak-realm concat-all
+      env: KEYCLOAK_ISSUER_URL
+
+stack:
+  defines: group
+  members:
+    - go-keycloak-demo/app-db
+    - go-keycloak-demo/keycloak-db
+    - go-keycloak-demo/keycloak
+    - go-keycloak-demo/api

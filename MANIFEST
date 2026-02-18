@@ -1,0 +1,11 @@
+REPO go-keycloak-demo
+LOAD go-keycloak-demo.yaml
+ENTRY go-keycloak-demo/stack
+SECRET keycloak-db-password
+
+# Build the API image from this repo (optional if you already pushed api:latest to a registry)
+IMAGE api:latest go-keycloak-demo/api . Dockerfile
+
+# Assets shipped as blobs and mounted into containers
+BLOBS postgres-init:deployments/postgres keycloak-realm:deployments/keycloak
+BLOBSIGNORE .git .idea **/.DS_Store **/node_modules **/dist **/bin **/obj
